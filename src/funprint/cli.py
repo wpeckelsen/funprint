@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 
 from .client import AsyncFunPrinter, FunPrinter, FunPrintConnectionError, FunPrintJobError
-from .image import save_normalized_image
+from .image import prepare_image, save_normalized_image
 from .protocol import PRINTER_WIDTH
 from .web import WebImageError, discover_image_urls, download_image
 
@@ -60,16 +60,106 @@ def _add_image_settings(parser):
 
 def _add_batch_options(parser):
     parser.add_argument("--dry-run", action="store_true", help="List the images without printing or connecting to Bluetooth")
+    parser.add_argument("-y", "--yes", action="store_true", help="Print without asking for confirmation")
+    parser.add_argument("--continuous", action="store_true", help="Join the images into one uninterrupted print job")
     parser.add_argument("--limit", type=_positive_int, help="Print only the first N images")
-    parser.add_argument("--feed", "-f", type=_nonnegative_int, default=80, help="Blank lines after each picture (default: 80)")
+    parser.add_argument("--feed", "-f", type=_nonnegative_int, default=80, help="Blank lines after each picture, or after the strip with --continuous (default: 80)")
     parser.add_argument("--dither", "-d", choices=["floyd", "atkinson", "none"], default="floyd", help="Dithering algorithm (default: floyd)")
     parser.add_argument("--face-focus", action="store_true", help="Auto-crop pictures around faces")
     _add_image_settings(parser)
 
 
+def _confirm_batch(count, source, assume_yes, continuous=False):
+    if assume_yes or not sys.stdin.isatty():
+        return True
+    try:
+        mode = " as one continuous strip" if continuous else ""
+        answer = input(f"Print all {count} photos from {source}{mode}? [y/N] ").strip().casefold()
+    except EOFError:
+        answer = ""
+    if answer in {"y", "yes"}:
+        return True
+    print("Cancelled; nothing was printed.")
+    return False
+
+
+async def _select_printer(args):
+    if args.mac:
+        return
+
+    from bleak import BleakScanner
+    from bleak.exc import BleakError
+
+    print("Looking for nearby printers...", flush=True)
+    try:
+        devices = await BleakScanner.discover(timeout=6.0)
+    except (BleakError, OSError) as exc:
+        raise FunPrintConnectionError(f"Bluetooth scan failed: {exc}") from exc
+
+    printers = [device for device in devices if device.name and ("MX" in device.name or "Fun" in device.name)]
+    if not printers:
+        raise FunPrintConnectionError("No nearby Fun Print printer found. Turn it on and try again.")
+    if len(printers) == 1:
+        args.mac = printers[0].address
+        print(f"Found {printers[0].name}.", flush=True)
+        return
+
+    if not sys.stdin.isatty():
+        raise FunPrintConnectionError("More than one printer is nearby. Run `funprint scan` and choose one with --mac.")
+    print("More than one printer is nearby:")
+    for index, device in enumerate(printers, 1):
+        print(f"{index}. {device.name} ({device.address})")
+    try:
+        choice = int(input(f"Choose printer [1-{len(printers)}]: ").strip())
+    except (ValueError, EOFError) as exc:
+        raise FunPrintConnectionError("Invalid printer selection.") from exc
+    if not 1 <= choice <= len(printers):
+        raise FunPrintConnectionError("Invalid printer selection.")
+    args.mac = printers[choice - 1].address
+
+
 async def _print_batch(paths, args):
+    raster = None
+    total_lines = None
+    if args.continuous:
+        print(f"Combining {len(paths)} images into one continuous print job...", flush=True)
+        raster = bytearray()
+        total_lines = 0
+        for index, path in enumerate(paths, 1):
+            print(f"Processing {index}/{len(paths)}: {path.name}", flush=True)
+            try:
+                image_data, image_lines = prepare_image(
+                    path, feed_lines=0, dither=args.dither, face_focus=args.face_focus,
+                    gamma=args.gamma, contrast=args.contrast,
+                )
+            except (OSError, ValueError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+                raise FunPrintJobError(f"Could not prepare image {path}: {exc}") from exc
+            if total_lines + image_lines + args.feed > 65535:
+                raise FunPrintJobError(
+                    "The continuous strip is too long for one print job (maximum 65535 rows). "
+                    "Print fewer images or use separate jobs."
+                )
+            raster.extend(image_data)
+            total_lines += image_lines
+        if args.feed:
+            raster.extend(bytes(PRINTER_WIDTH_BYTES * args.feed))
+            total_lines += args.feed
+
+    await _select_printer(args)
     print("Connecting to printer...", flush=True)
     async with AsyncFunPrinter(address=args.mac) as printer:
+        if printer._device is not None:
+            print(f"Connected to {printer._device.name}.", flush=True)
+        if args.continuous:
+            print(f"Sending one continuous job ({len(paths)} photos, {total_lines} rows)...", flush=True)
+            try:
+                await printer.print_raster(raster, total_lines, density=args.density)
+            except FunPrintJobError as exc:
+                raise FunPrintJobError(
+                    f"Continuous job for {len(paths)} photos was not confirmed; it may be partial. {exc}"
+                ) from exc
+            print(f"Confirmed one continuous job for {len(paths)} photos.", flush=True)
+            return
         for index, path in enumerate(paths, 1):
             print(f"Printing {index}/{len(paths)}...", flush=True)
             try:
@@ -98,6 +188,8 @@ def _print_url(args):
     if args.dry_run:
         for index, url in enumerate(urls, 1):
             print(f"{index}. {url}")
+        return
+    if not _confirm_batch(len(urls), args.url, args.yes, continuous=args.continuous):
         return
 
     # Download and validate the entire batch before connecting to the printer.
@@ -140,6 +232,9 @@ def _print_folder(args):
     if args.dry_run:
         for index, path in enumerate(paths, 1):
             print(f"{index}. {path}")
+        return
+
+    if not _confirm_batch(len(paths), folder.name, args.yes, continuous=args.continuous):
         return
 
     # Stage copies so decoding failures happen before paper is used.
@@ -185,7 +280,7 @@ def main():
         prog="funprint",
         description="Print to Fun Print / Yintibao (MXW01) Thermal Printers via BLE"
     )
-    parser.add_argument("--mac", "-m", type=str, default="48:0F:57:28:B4:FD", help="Printer Bluetooth MAC address")
+    parser.add_argument("--mac", "-m", type=str, default=None, help="Printer Bluetooth address (default: find a nearby printer automatically)")
     
     subparsers = parser.add_subparsers(dest="command", help="Subcommand to execute")
 
@@ -248,9 +343,16 @@ def main():
             printer.print_text(args.content, font_size=args.font_size, align=args.align, feed=args.feed)
             print("Done!")
         elif args.command == "image":
-            print(f"Printing image: {args.path} (dither={args.dither}, face_focus={args.face_focus})...")
+            image_path = Path(args.path).expanduser()
+            if image_path.is_dir():
+                raise FunPrintJobError(
+                    f"{image_path} is a folder. Use `funprint folder \"{image_path}\"` to print its photos."
+                )
+            if not image_path.is_file():
+                raise FunPrintJobError(f"Image file not found: {image_path}")
+            print(f"Printing image: {image_path} (dither={args.dither}, face_focus={args.face_focus})...")
             printer.print_image(
-                args.path, feed=args.feed, dither=args.dither, face_focus=args.face_focus,
+                image_path, feed=args.feed, dither=args.dither, face_focus=args.face_focus,
                 density=args.density, gamma=args.gamma, contrast=args.contrast,
             )
             print("Done!")

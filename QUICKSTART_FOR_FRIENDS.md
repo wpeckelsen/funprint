@@ -42,18 +42,11 @@ use Bluetooth, allow it.
    Terminal, move into this same `funprint` folder, and run
    `source .venv/bin/activate`.
 
-## 4. Find the printer
+## 4. Turn on the printer
 
-With the printer awake and nearby, run:
-
-```bash
-funprint scan
-```
-
-The command lists nearby Fun Print printers and their Bluetooth addresses. On
-macOS the address is usually a UUID, not the printer's printed serial number.
-Copy the address shown beside your printer. If no printer appears, wake it,
-check that the phone app is closed, and scan again.
+Keep the printer awake and nearby. FunPrint will find it automatically if it is
+the only nearby Fun Print printer. If there are several, it will ask you which
+one to use. You can also select one directly with `--mac`.
 
 ## 5. Prepare pictures (optional)
 
@@ -70,25 +63,28 @@ are left alone. It supports common image formats; animated files use their
 first frame and transparent areas become white. To include subfolders, add
 `--recursive` before the folder path.
 
-## 6. Preview, then print
+## 6. Print pictures
 
-Preview the JPEG folder first. Replace the address and drag the `JPEG` folder
-into Terminal where the example path appears:
+Run one command for the folder. Type the command up to the space after `folder `,
+then drag the `JPEG` folder from Finder into Terminal and press Return:
 
 ```bash
-funprint --mac "PASTE-PRINTER-ADDRESS-HERE" folder "/path/to/your/pictures/JPEG" --dry-run
+funprint folder
 ```
 
-If the list looks right, run the same command without `--dry-run`:
+FunPrint will count the pictures and ask before printing. Answer `y` to continue
+or press Return to cancel. Add `--dry-run` to list the images without printing,
+or `--yes` to skip the confirmation prompt. Add `--continuous` to send all the
+pictures together as one uninterrupted strip and one print job.
 
 ```bash
-funprint --mac "PASTE-PRINTER-ADDRESS-HERE" folder "/path/to/your/pictures/JPEG"
+funprint folder "/path/to/your/pictures/JPEG" --dry-run
 ```
 
 You can also print a single picture:
 
 ```bash
-funprint --mac "PASTE-PRINTER-ADDRESS-HERE" image "/path/to/picture.jpg"
+funprint image "/path/to/picture.jpg"
 ```
 
 Keep the printer on and near the Mac until each picture is confirmed. If a job

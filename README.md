@@ -35,10 +35,11 @@ python -m pip install -e .
 
 With the virtual environment activated, the `funprint` command is available:
 
-Run these commands from the cloned repository's root directory. Choose your own
-printer with the global `--mac` option before the subcommand. On macOS this value
-is the device UUID reported by BLE discovery, rather than its hardware MAC
-address; the repository's default address belongs to an example device.
+Run these commands from the cloned repository's root directory. FunPrint finds
+a nearby printer automatically when there is one and asks you to choose if there
+are several. You can also select one directly with the global `--mac` option
+before the subcommand. On macOS this value is the device UUID reported by BLE
+discovery, rather than its hardware MAC address.
 
 For a fresh Mac setup, see [QUICKSTART_FOR_FRIENDS.md](QUICKSTART_FOR_FRIENDS.md).
 It covers installing Python and FunPrint, finding the printer, converting a
@@ -78,11 +79,17 @@ python3 scripts/convert_folder_to_jpeg.py "/path/to/photos"
 Then use `funprint folder` to preview or print that `JPEG` subfolder.
 
 ```bash
-# List the pictures without connecting to the printer
+# Preview the pictures without connecting to the printer
 funprint folder "/path/to/photos" --dry-run
 
-# Print the whole folder as one batch
+# Review the count, confirm with y, and print the whole folder
 funprint folder "/path/to/photos"
+
+# Print the photos together as one uninterrupted strip/job
+funprint folder "/path/to/photos" --continuous
+
+# Skip the confirmation prompt
+funprint folder "/path/to/photos" --yes
 
 # Include subfolders, or print only the first 3 pictures
 funprint folder "/path/to/photos" --recursive
@@ -95,12 +102,20 @@ TIFF/TIF, and AVIF (when supported by your Pillow installation). Hidden files,
 hidden folders, and other file types are excluded. Subfolders are included only
 with `--recursive`; their relative paths determine print order.
 
-The command checks and prepares the entire batch before connecting to Bluetooth,
-then prints using one connection. Camera orientation is applied, transparency is
+The command asks before printing in an interactive terminal. It checks and
+prepares the entire batch before connecting to Bluetooth, then prints using one
+connection. A nearby printer is selected automatically when no `--mac` is
+provided. Camera orientation is applied, transparency is
 placed on white, and animated images use their first frame. Preparation uses
 temporary copies and leaves your originals untouched. A damaged or unsupported
 image stops the batch before printing begins. `--dither`, `--face-focus`, `--feed`,
 and the global `--mac` option also work with this command.
+
+With `--continuous`, the images are processed individually and joined into one
+raster job with no blank feed between them. `--feed` then adds blank rows only
+after the whole strip. A single job is limited to 65,535 rows by the protocol;
+the printer firmware may impose a lower limit that has not been independently
+verified.
 
 ### Adjust image settings
 
@@ -112,7 +127,7 @@ The `image`, `folder`, and `url` commands accept:
 | `--gamma 1.2` | `1.0` | Lightens midtones above 1; values below 1 darken them. |
 | `--contrast 1.2` | `1.0` | Increases contrast above 1; values below 1 soften it. |
 | `--dither atkinson` | `floyd` | Chooses how grayscale becomes black and white dots. |
-| `--feed 40` | `80` | Sets blank raster rows after each picture. |
+| `--feed 40` | `80` | Sets blank rows after each picture, or after the whole strip with `--continuous`. |
 
 For example, to print this folder with a darker hardware setting:
 
@@ -144,7 +159,7 @@ Give the `url` command a public webpage URL to print its pictures in page order:
 # List the image URLs without connecting to the printer
 funprint url "https://example.com/gallery" --dry-run
 
-# Download all pictures, then print the whole batch
+# Download all pictures, then confirm to print the whole batch
 funprint url "https://example.com/gallery"
 
 # Print only the first 3 unique images, with a smaller gap between them

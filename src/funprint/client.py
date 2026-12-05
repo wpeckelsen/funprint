@@ -229,62 +229,78 @@ class AsyncFunPrinter:
                 image, feed_lines=feed, dither=dither, face_focus=face_focus,
                 gamma=gamma, contrast=contrast,
             )
-            if not 1 <= total_lines <= 65535:
-                raise FunPrintJobError("An image including its margin must contain 1 to 65535 rows.")
-            if not self.is_connected:
-                await self.connect()
-            assert self._client is not None
-            completion = None
-            try:
-                await self._client.write_gatt_char(
-                    CTRL_CHAR_UUID, make_command(Command.INIT, b"\x00"), response=False
-                )
-                await asyncio.sleep(0.01)
-                await self._client.write_gatt_char(
-                    CTRL_CHAR_UUID, make_command(Command.SET_INTENSITY, bytes([density])), response=False
-                )
-                await asyncio.sleep(0.01)
-                await self._wait_ready(self.timeout)
-                completion = self._arm_response(Command.PRINT_COMPLETE)
-                accepted = await self._request(
-                    Command.PRINT_REQUEST,
-                    total_lines.to_bytes(2, "little") + bytes([PRINTER_WIDTH_BYTES, 0]),
-                )
-                if not accepted or accepted[0] != 0:
-                    raise FunPrintJobError(f"Printer rejected the image (response {accepted.hex()}).")
+            await self._send_raster(byte_data, total_lines, density)
 
-                characteristic = self._client.services.get_characteristic(DATA_CHAR_UUID)
-                if characteristic is None:
-                    raise FunPrintJobError("Printer data characteristic was not found.")
-                chunk_size = max(1, min(PRINTER_WIDTH_BYTES, characteristic.max_write_without_response_size))
-                for start in range(0, len(byte_data), PRINTER_WIDTH_BYTES):
-                    row = byte_data[start:start + PRINTER_WIDTH_BYTES]
-                    for offset in range(0, len(row), chunk_size):
-                        await self._client.write_gatt_char(DATA_CHAR_UUID, row[offset:offset + chunk_size], response=False)
-                    # Retain conservative pacing; completion replaces the old fixed sleep.
-                    await asyncio.sleep(0.012)
-                await self._client.write_gatt_char(
-                    CTRL_CHAR_UUID, make_command(Command.FLUSH, b"\x00"), response=False
-                )
-                completion_timeout = max(15.0, total_lines / 15.0 + 5.0)
-                result = await self._wait_response(Command.PRINT_COMPLETE, completion, completion_timeout)
-                if not result or result[0] != 0:
-                    raise FunPrintJobError(f"Printer reported unsuccessful completion: {result.hex()}")
-                # Some firmware returns a duplicated CRC of the full raster stream.
-                if len(result) == 3 and result[1] == result[2] and result[1] != crc8(byte_data):
-                    raise FunPrintJobError("Printer image checksum differs from the sent data; print may be truncated.")
-                await self._wait_ready(completion_timeout)
-            except FunPrintJobError:
-                raise
-            except Exception as e:
-                raise FunPrintJobError(f"Error during print job: {e}") from e
-            finally:
-                if completion is not None:
-                    if not completion.done():
-                        completion.cancel()
-                    elif not completion.cancelled():
-                        completion.exception()  # Consume a disconnect error if another operation failed first.
-                    self._waiters.pop(int(Command.PRINT_COMPLETE), None)
+    async def print_raster(self, byte_data: bytes | bytearray, total_lines: int, density: int = 93) -> None:
+        """Print an already prepared, 384-pixel-wide 1-bit raster as one job."""
+        if not isinstance(density, int) or not 0 <= density <= 255:
+            raise FunPrintJobError("Density must be an integer from 0 to 255.")
+        if not isinstance(total_lines, int) or not 1 <= total_lines <= 65535:
+            raise FunPrintJobError("A print job must contain 1 to 65535 rows.")
+        expected_bytes = total_lines * PRINTER_WIDTH_BYTES
+        if len(byte_data) != expected_bytes:
+            raise FunPrintJobError(
+                f"Raster has {len(byte_data)} bytes; expected {expected_bytes} for {total_lines} rows."
+            )
+
+        async with self._job_lock:
+            await self._send_raster(byte_data, total_lines, density)
+
+    async def _send_raster(self, byte_data: bytes | bytearray, total_lines: int, density: int) -> None:
+        if not self.is_connected:
+            await self.connect()
+        assert self._client is not None
+        completion = None
+        try:
+            await self._client.write_gatt_char(
+                CTRL_CHAR_UUID, make_command(Command.INIT, b"\x00"), response=False
+            )
+            await asyncio.sleep(0.01)
+            await self._client.write_gatt_char(
+                CTRL_CHAR_UUID, make_command(Command.SET_INTENSITY, bytes([density])), response=False
+            )
+            await asyncio.sleep(0.01)
+            await self._wait_ready(self.timeout)
+            completion = self._arm_response(Command.PRINT_COMPLETE)
+            accepted = await self._request(
+                Command.PRINT_REQUEST,
+                total_lines.to_bytes(2, "little") + bytes([PRINTER_WIDTH_BYTES, 0]),
+            )
+            if not accepted or accepted[0] != 0:
+                raise FunPrintJobError(f"Printer rejected the image (response {accepted.hex()}).")
+
+            characteristic = self._client.services.get_characteristic(DATA_CHAR_UUID)
+            if characteristic is None:
+                raise FunPrintJobError("Printer data characteristic was not found.")
+            chunk_size = max(1, min(PRINTER_WIDTH_BYTES, characteristic.max_write_without_response_size))
+            for start in range(0, len(byte_data), PRINTER_WIDTH_BYTES):
+                row = byte_data[start:start + PRINTER_WIDTH_BYTES]
+                for offset in range(0, len(row), chunk_size):
+                    await self._client.write_gatt_char(DATA_CHAR_UUID, row[offset:offset + chunk_size], response=False)
+                # Retain conservative row pacing; completion replaces the old fixed sleep.
+                await asyncio.sleep(0.012)
+            await self._client.write_gatt_char(
+                CTRL_CHAR_UUID, make_command(Command.FLUSH, b"\x00"), response=False
+            )
+            completion_timeout = max(15.0, total_lines / 15.0 + 5.0)
+            result = await self._wait_response(Command.PRINT_COMPLETE, completion, completion_timeout)
+            if not result or result[0] != 0:
+                raise FunPrintJobError(f"Printer reported unsuccessful completion: {result.hex()}")
+            # Some firmware returns a duplicated CRC of the full raster stream.
+            if len(result) == 3 and result[1] == result[2] and result[1] != crc8(byte_data):
+                raise FunPrintJobError("Printer image checksum differs from the sent data; print may be truncated.")
+            await self._wait_ready(completion_timeout)
+        except FunPrintJobError:
+            raise
+        except Exception as e:
+            raise FunPrintJobError(f"Error during print job: {e}") from e
+        finally:
+            if completion is not None:
+                if not completion.done():
+                    completion.cancel()
+                elif not completion.cancelled():
+                    completion.exception()  # Consume a disconnect error if another operation failed first.
+                self._waiters.pop(int(Command.PRINT_COMPLETE), None)
 
     async def print_text(
         self,
